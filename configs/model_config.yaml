@@ -49,6 +49,7 @@ training:
 
 # --- Data ---
 data:
+  raw_file: "data/raw/tinystories_100000.txt"
   train_file: "data/processed/train.txt"
   val_file: "data/processed/val.txt"
   max_seq_length: 512

@@ -1,8 +1,8 @@
 """
-Data Preprocessing & Tokenization Pipeline for ~20M LLM
+Data Preprocessing & Tokenization Pipeline for ~17M LLM
 =========================================================
 Target:
-  - Dataset: FineWeb-Edu (streamed sample)
+  - Dataset: TinyStories (roneneldan/TinyStories)
   - Tokenizer: Byte-Pair Encoding (BPE), 16,000 vocabulary
   - Target Context: 512 tokens
   - DataLoaders: Batch size 8, 90/10 train/validation split
@@ -10,6 +10,7 @@ Target:
 
 import os
 import sys
+import argparse
 from pathlib import Path
 import torch
 from torch.utils.data import Dataset, DataLoader, random_split
@@ -21,7 +22,6 @@ from tokenizers.pre_tokenizers import ByteLevel
 from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 from transformers import PreTrainedTokenizerFast
 from tqdm import tqdm
-
 
 import yaml
 
@@ -37,7 +37,7 @@ config = load_config()
 VOCAB_SIZE = config["model"]["vocab_size"]
 CONTEXT_LENGTH = config["model"]["max_position_embeddings"]
 BATCH_SIZE = config["training"]["batch_size"]
-TARGET_NUM_SAMPLES = 100000  # Scaled up for better language modeling & generalization
+TARGET_NUM_SAMPLES = 100000  # Default 100k stories (~15M tokens) for high coherence
 
 
 def ensure_dirs():
@@ -45,43 +45,44 @@ def ensure_dirs():
     TOKENIZER_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def download_or_stream_fineweb_edu(num_samples=TARGET_NUM_SAMPLES):
+def download_or_stream_tinystories(num_samples=TARGET_NUM_SAMPLES):
     """
-    Streams samples from FineWeb-Edu (sample-10BT split) and caches raw text locally.
+    Streams samples from roneneldan/TinyStories and caches raw text locally.
+    TinyStories features clean, child-accessible vocabulary and coherent sentence
+    structures that allow small (~17M) models to produce fluent, grammatical English.
     """
-    raw_text_file = RAW_DATA_DIR / f"fineweb_edu_{num_samples}.txt"
+    raw_text_file = RAW_DATA_DIR / f"tinystories_{num_samples}.txt"
     if raw_text_file.exists() and raw_text_file.stat().st_size > 0:
         print(f"[INFO] Found existing cached text: {raw_text_file}")
         return raw_text_file
 
-    print(f"[INFO] Streaming {num_samples} documents from HuggingFaceFW/fineweb-edu (sample-10BT)...")
+    print(f"[INFO] Streaming {num_samples} stories from roneneldan/TinyStories...")
     dataset = load_dataset(
-        "HuggingFaceFW/fineweb-edu",
-        name="sample-10BT",
+        "roneneldan/TinyStories",
         split="train",
         streaming=True
     )
 
     count = 0
     with open(raw_text_file, "w", encoding="utf-8") as f:
-        for item in tqdm(dataset, total=num_samples, desc="Streaming FineWeb-Edu"):
-            text = item.get("text", "").strip()
-            if len(text) > 200:  # Skip tiny fragments
+        for item in tqdm(dataset, total=num_samples, desc="Streaming TinyStories"):
+            text = " ".join(item.get("text", "").split())
+            if len(text) > 50:  # Skip empty or negligible lines
                 f.write(text + "\n<|endoftext|>\n")
                 count += 1
                 if count >= num_samples:
                     break
 
-    print(f"[SUCCESS] Downloaded and cached {count} articles to {raw_text_file}")
+    print(f"[SUCCESS] Downloaded and cached {count} stories to {raw_text_file}")
     return raw_text_file
 
 
-def train_bpe_tokenizer(raw_text_file, vocab_size=VOCAB_SIZE):
+def train_bpe_tokenizer(raw_text_file, vocab_size=VOCAB_SIZE, force_retrain=False):
     """
     Trains a Byte-Level BPE tokenizer (GPT-2 style) with specified vocab size.
     """
     tokenizer_file = TOKENIZER_DIR / "tokenizer.json"
-    if tokenizer_file.exists():
+    if tokenizer_file.exists() and not force_retrain:
         print(f"[INFO] Using existing tokenizer from {tokenizer_file}")
         fast_tokenizer = PreTrainedTokenizerFast(
             tokenizer_file=str(tokenizer_file),
@@ -165,10 +166,15 @@ def prepare_dataloaders(raw_text_file, tokenizer, max_length=CONTEXT_LENGTH, bat
     with open(raw_text_file, "r", encoding="utf-8") as f:
         for line in tqdm(f, desc="Tokenizing"):
             text = line.strip()
-            if text:
-                tokens = tokenizer.encode(text)
-                all_tokens.extend(tokens)
+            if not text:
+                continue
+
+            # The downloader writes one explicit delimiter after each story.
+            # Keep that delimiter as the only EOS token for the story.
+            if text == "<|endoftext|>":
                 all_tokens.append(eos_token_id)
+            else:
+                all_tokens.extend(tokenizer.encode(text, add_special_tokens=False))
 
     print(f"[INFO] Total tokens generated: {len(all_tokens):,}")
     full_dataset = TextChunkDataset(all_tokens, max_length=max_length)
@@ -212,7 +218,7 @@ def test_and_verify(tokenizer, train_loader):
     print("=" * 60)
 
     # 1. Test encoding/decoding on sample text
-    sample_sentence = "The theory of relativity explains how gravity affects spacetime."
+    sample_sentence = "Once upon a time, a little puppy found a shiny red ball in the garden."
     encoded = tokenizer(sample_sentence)
     tokens = encoded["input_ids"]
     decoded = tokenizer.decode(tokens)
@@ -239,16 +245,23 @@ def test_and_verify(tokenizer, train_loader):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="TinyStories Data Pipeline & BPE Tokenizer")
+    parser.add_argument("--samples", "-s", type=int, default=TARGET_NUM_SAMPLES,
+                        help=f"Number of stories to stream (default: {TARGET_NUM_SAMPLES})")
+    parser.add_argument("--retrain-tokenizer", action="store_true",
+                        help="Force retraining of the 16k BPE tokenizer on the new dataset")
+    args = parser.parse_args()
+
     print("+" * 60)
-    print("  FineWeb-Edu Pipeline & BPE Tokenizer Setup")
+    print("  TinyStories Pipeline & BPE Tokenizer Setup")
     print("+" * 60)
 
     ensure_dirs()
-    # 1. Download/Stream
-    raw_file = download_or_stream_fineweb_edu(num_samples=TARGET_NUM_SAMPLES)
+    # 1. Download/Stream TinyStories
+    raw_file = download_or_stream_tinystories(num_samples=args.samples)
 
-    # 2. Train Tokenizer
-    tokenizer = train_bpe_tokenizer(raw_file, vocab_size=VOCAB_SIZE)
+    # 2. Train or Load Tokenizer
+    tokenizer = train_bpe_tokenizer(raw_file, vocab_size=VOCAB_SIZE, force_retrain=args.retrain_tokenizer)
 
     # 3. Create DataLoaders
     train_loader, val_loader = prepare_dataloaders(raw_file, tokenizer)

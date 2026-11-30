@@ -111,13 +111,11 @@ def main(verify_only=False, resume_checkpoint=None):
         
     tokenizer = PreTrainedTokenizerFast.from_pretrained(str(TOKENIZER_DIR))
     
-    # Check for the scaled 100k dataset first, otherwise fallback to existing
-    raw_text_file = RAW_DATA_DIR / "fineweb_edu_100000.txt"
-    if not raw_text_file.exists():
-        raw_text_file = RAW_DATA_DIR / "fineweb_edu_10000.txt"
+    raw_path = config.get("data", {}).get("raw_file", "data/raw/tinystories_100000.txt")
+    raw_text_file = PROJECT_ROOT / raw_path
     
     if not raw_text_file.exists():
-        print(f"[ERROR] Data file not found in {RAW_DATA_DIR}. Please run prepare_data.py first.")
+        print(f"[ERROR] Data file not found: {raw_text_file}. Run prepare_data.py first.")
         sys.exit(1)
         
     print(f"[INFO] Using dataset: {raw_text_file.name}")

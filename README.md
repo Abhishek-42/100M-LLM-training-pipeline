@@ -18,7 +18,7 @@ Rix-17M is a radically simple, zero-bloat PyTorch pipeline built for "hardware-p
 | **Intermediate Size (MLP)** | **1,536** |
 | **Context Window (Max Sequence Length)** | **512 tokens** |
 | **Activation Function** | `gelu_new` |
-| **Dataset** | **FineWeb-Edu** (~11.1 Million tokens) |
+| **Dataset** | **TinyStories** (100,000-story streaming subset) |
 | **Train / Validation Split** | **90% / 10%** |
 | **Micro-Batch Size** | **8** |
 | **Gradient Accumulation Steps** | **4** (Effective Batch Size = 32) |
@@ -49,7 +49,7 @@ pip install -r requirements.txt
 ```
 
 ### 4. Prepare Data & Build Tokenizer
-Downloads the FineWeb-Edu dataset slice and trains the 16k BPE tokenizer:
+Downloads the TinyStories dataset slice and trains the 16k BPE tokenizer:
 ```powershell
 python scripts/prepare_data.py
 ```
