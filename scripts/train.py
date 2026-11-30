@@ -62,6 +62,10 @@ def setup_model(config, tokenizer):
     print(f"[INFO] Model Parameter Count: {num_params / 1e6:.2f} M")
     return model
 
+def unwrap_model(model):
+    """Return the underlying Hugging Face model when DataParallel is active."""
+    return model.module if isinstance(model, torch.nn.DataParallel) else model
+
 @torch.no_grad()
 def evaluate(model, val_loader, device, eval_iters=50):
     """Calculates validation loss without keeping gradients to save VRAM."""
@@ -84,7 +88,8 @@ def evaluate(model, val_loader, device, eval_iters=50):
         else:
             outputs = model(input_ids, labels=labels)
             
-        losses.append(outputs.loss.item())
+        # DataParallel gathers one loss value from each GPU; use their mean.
+        losses.append(outputs.loss.mean().item())
         
     model.train()
     return sum(losses) / len(losses)
@@ -100,10 +105,17 @@ def main(verify_only=False, resume_checkpoint=None):
     config = load_config()
     train_cfg = config["training"]
     
-    device_name = config.get("hardware", {}).get("device", "cuda")
+    hardware_cfg = config.get("hardware", {})
+    device_name = hardware_cfg.get("device", "cuda")
     device = torch.device(device_name if torch.cuda.is_available() else "cpu")
     device_type = "cuda" if "cuda" in str(device) else "cpu"
     print(f"[INFO] Using device: {device}")
+
+    gpu_count = torch.cuda.device_count() if device_type == "cuda" else 0
+    multi_gpu_setting = hardware_cfg.get("multi_gpu", "auto")
+    use_multi_gpu = multi_gpu_setting in (True, "auto") and gpu_count > 1
+    if device_type == "cuda":
+        print(f"[INFO] CUDA GPUs detected: {gpu_count}")
     
     if not TOKENIZER_DIR.exists():
         print(f"[ERROR] Tokenizer not found at {TOKENIZER_DIR}. Run prepare_data.py first.")
@@ -129,6 +141,11 @@ def main(verify_only=False, resume_checkpoint=None):
     
     model = setup_model(config, tokenizer)
     model.to(device)
+
+    if use_multi_gpu:
+        device_ids = list(range(gpu_count))
+        model = torch.nn.DataParallel(model, device_ids=device_ids, output_device=device_ids[0])
+        print(f"[INFO] Multi-GPU training enabled across GPUs: {device_ids}")
     
     optimizer = AdamW(
         model.parameters(), 
@@ -152,7 +169,7 @@ def main(verify_only=False, resume_checkpoint=None):
     if resume_checkpoint is not None:
         print(f"\n[INFO] Loading checkpoint state from: {resume_checkpoint}")
         ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
+        unwrap_model(model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
@@ -195,10 +212,10 @@ def main(verify_only=False, resume_checkpoint=None):
             if device_type == "cuda" and train_cfg.get("fp16", True):
                 with torch.amp.autocast("cuda"):
                     outputs = model(input_ids, labels=labels)
-                    loss = outputs.loss / grad_accum_steps
+                    loss = outputs.loss.mean() / grad_accum_steps
             else:
                 outputs = model(input_ids, labels=labels)
-                loss = outputs.loss / grad_accum_steps
+                loss = outputs.loss.mean() / grad_accum_steps
             
             scaler.scale(loss).backward()
             
@@ -231,7 +248,7 @@ def main(verify_only=False, resume_checkpoint=None):
                     save_dict = {
                         'step': global_step,
                         'epoch': epoch,
-                        'model_state_dict': model.state_dict(),
+                        'model_state_dict': unwrap_model(model).state_dict(),
                         'optimizer_state_dict': optimizer.state_dict(),
                         'scheduler_state_dict': scheduler.state_dict(),
                         'loss': actual_loss
@@ -256,7 +273,7 @@ def main(verify_only=False, resume_checkpoint=None):
     save_dict = {
         'step': global_step,
         'epoch': epochs - 1,
-        'model_state_dict': model.state_dict(),
+        'model_state_dict': unwrap_model(model).state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
         'scheduler_state_dict': scheduler.state_dict(),
     }
@@ -264,7 +281,7 @@ def main(verify_only=False, resume_checkpoint=None):
     
     # Final save (Hugging Face Format - Needed for Ollama/GGUF Conversion)
     hf_save_dir = CHECKPOINT_DIR / "Rix-17M-HF"
-    model.save_pretrained(str(hf_save_dir))
+    unwrap_model(model).save_pretrained(str(hf_save_dir))
     tokenizer.save_pretrained(str(hf_save_dir))
     
     print(f"\n[INFO] Training complete!")

@@ -65,6 +65,8 @@ python scripts/prepare_data.py
   ```
   *(Automatically finds your latest checkpoint in `models/checkpoints/` and resumes seamlessly).*
 
+When more than one CUDA GPU is available, the trainer automatically splits each batch across all visible GPUs. No different training command is required.
+
 ---
 
 ## 💬 Test / Generate Prompts

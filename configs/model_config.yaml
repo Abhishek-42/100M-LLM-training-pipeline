@@ -73,5 +73,6 @@ logging:
 # --- Hardware ---
 hardware:
   device: "cuda"                # cuda or cpu
+  multi_gpu: "auto"             # Use every visible CUDA GPU when more than one is available
   dataloader_num_workers: 4
   pin_memory: true
