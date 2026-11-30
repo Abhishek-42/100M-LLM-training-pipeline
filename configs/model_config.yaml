@@ -28,7 +28,7 @@ tokenizer:
 
 # --- Training ---
 training:
-  epochs: 3
+  epochs: 25
   batch_size: 8                 # Fits safely in 4GB VRAM
   gradient_accumulation_steps: 4 # Effective batch size = 32
   learning_rate: 6.0e-4
