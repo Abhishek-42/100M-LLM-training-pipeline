@@ -26,10 +26,8 @@ build/
 Thumbs.db
 
 # Model weights & checkpoints (large files)
-models/checkpoints/*.pt
-models/checkpoints/*.bin
-models/checkpoints/*.safetensors
-models/checkpoints/Rix-17M-HF/
+models/checkpoints/*
+!models/checkpoints/.gitkeep
 models/trained/*.pt
 models/trained/*.bin
 models/trained/*.safetensors

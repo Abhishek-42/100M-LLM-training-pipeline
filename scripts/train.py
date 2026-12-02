@@ -195,7 +195,7 @@ def main(verify_only=False, resume_checkpoint=None):
     print("=" * 60)
     
     model.train()
-    save_steps = config.get("checkpointing", {}).get("save_steps", 500)
+    save_steps = config.get("checkpointing", {}).get("save_steps", 5000)
     eval_steps = 250  # Evaluate validation loss every 250 steps
     
     for epoch in range(start_epoch, epochs):
