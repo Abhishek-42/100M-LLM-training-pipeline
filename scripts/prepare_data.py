@@ -1,8 +1,8 @@
 """
-Data Preprocessing & Tokenization Pipeline for ~17M LLM
+Data Preprocessing & Tokenization Pipeline for ~100M LLM
 =========================================================
 Target:
-  - Dataset: TinyStories (roneneldan/TinyStories)
+  - Dataset: SmolLM-Corpus cosmopedia-v2, middle-school audience
   - Tokenizer: Byte-Pair Encoding (BPE), 16,000 vocabulary
   - Target Context: 512 tokens
   - DataLoaders: Batch size 8, 90/10 train/validation split
@@ -11,6 +11,7 @@ Target:
 import os
 import sys
 import argparse
+import hashlib
 from pathlib import Path
 import torch
 from torch.utils.data import Dataset, DataLoader, random_split
@@ -37,7 +38,7 @@ config = load_config()
 VOCAB_SIZE = config["model"]["vocab_size"]
 CONTEXT_LENGTH = config["model"]["max_position_embeddings"]
 BATCH_SIZE = config["training"]["batch_size"]
-TARGET_NUM_SAMPLES = 100000  # Default 100k stories (~15M tokens) for high coherence
+TARGET_NUM_SAMPLES = 10000  # Approximate 8M-token starting sample; verify actual count
 
 
 def ensure_dirs():
@@ -45,27 +46,35 @@ def ensure_dirs():
     TOKENIZER_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def download_or_stream_tinystories(num_samples=TARGET_NUM_SAMPLES):
+def is_validation(text):
+    return int.from_bytes(hashlib.sha256(text.encode('utf-8')).digest()[:8], 'big') % 10 == 0
+
+
+def download_or_stream_cosmopedia(num_samples=TARGET_NUM_SAMPLES):
     """
-    Streams samples from roneneldan/TinyStories and caches raw text locally.
-    TinyStories features clean, child-accessible vocabulary and coherent sentence
-    structures that allow small (~17M) models to produce fluent, grammatical English.
+    Stream a shuffled sample of middle-school Cosmopedia documents.
     """
-    raw_text_file = RAW_DATA_DIR / f"tinystories_{num_samples}.txt"
+    raw_text_file = PROJECT_ROOT / config['data']['raw_file']
     if raw_text_file.exists() and raw_text_file.stat().st_size > 0:
-        print(f"[INFO] Found existing cached text: {raw_text_file}")
+        print(f"[INFO] Reusing existing dataset: {raw_text_file}. --samples applies only to new downloads.")
         return raw_text_file
 
-    print(f"[INFO] Streaming {num_samples} stories from roneneldan/TinyStories...")
+    print(f"[INFO] Streaming {num_samples} middle-school Cosmopedia documents...")
     dataset = load_dataset(
-        "roneneldan/TinyStories",
+        "HuggingFaceTB/smollm-corpus",
+        name="cosmopedia-v2",
         split="train",
         streaming=True
-    )
+    ).shuffle(seed=42, buffer_size=10000)
 
     count = 0
-    with open(raw_text_file, "w", encoding="utf-8") as f:
-        for item in tqdm(dataset, total=num_samples, desc="Streaming TinyStories"):
+    temp_file = raw_text_file.with_suffix('.txt.partial')
+    if temp_file.exists():
+        raise FileExistsError(f"Partial download exists at {temp_file}; inspect or remove it before retrying.")
+    with open(temp_file, "x", encoding="utf-8") as f:
+        for item in tqdm(dataset, total=num_samples, desc="Streaming Cosmopedia"):
+            if item.get('audience') != 'middle_school_students':
+                continue
             text = " ".join(item.get("text", "").split())
             if len(text) > 50:  # Skip empty or negligible lines
                 f.write(text + "\n<|endoftext|>\n")
@@ -73,7 +82,10 @@ def download_or_stream_tinystories(num_samples=TARGET_NUM_SAMPLES):
                 if count >= num_samples:
                     break
 
-    print(f"[SUCCESS] Downloaded and cached {count} stories to {raw_text_file}")
+    if count != num_samples:
+        raise RuntimeError(f"Only {count} documents obtained; partial data is at {temp_file}")
+    temp_file.rename(raw_text_file)
+    print(f"[SUCCESS] Downloaded and cached {count} documents to {raw_text_file}")
     return raw_text_file
 
 
@@ -93,6 +105,9 @@ def train_bpe_tokenizer(raw_text_file, vocab_size=VOCAB_SIZE, force_retrain=Fals
         )
         return fast_tokenizer
 
+    if tokenizer_file.exists() and force_retrain:
+        raise FileExistsError(f"Move the existing tokenizer directory before retraining: {TOKENIZER_DIR}")
+
     print(f"[INFO] Training Byte-Level BPE Tokenizer (vocab_size={vocab_size})...")
     tokenizer = Tokenizer(BPE(unk_token="<unk>"))
     tokenizer.pre_tokenizer = ByteLevel(add_prefix_space=False)
@@ -109,7 +124,7 @@ def train_bpe_tokenizer(raw_text_file, vocab_size=VOCAB_SIZE, force_retrain=Fals
     def text_iterator():
         with open(raw_text_file, "r", encoding="utf-8") as f:
             for line in f:
-                if line.strip():
+                if line.strip() and line.strip() != '<|endoftext|>' and not is_validation(line.strip()):
                     yield line
 
     tokenizer.train_from_iterator(text_iterator(), trainer=trainer)
@@ -160,7 +175,7 @@ def prepare_dataloaders(raw_text_file, tokenizer, max_length=CONTEXT_LENGTH, bat
     Tokenizes raw text, creates fixed chunks, and splits 90/10 into PyTorch DataLoaders.
     """
     print(f"[INFO] Tokenizing text data into {max_length}-token sequences...")
-    all_tokens = []
+    train_tokens, val_tokens = [], []
     eos_token_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
 
     with open(raw_text_file, "r", encoding="utf-8") as f:
@@ -172,22 +187,16 @@ def prepare_dataloaders(raw_text_file, tokenizer, max_length=CONTEXT_LENGTH, bat
             # The downloader writes one explicit delimiter after each story.
             # Keep that delimiter as the only EOS token for the story.
             if text == "<|endoftext|>":
-                all_tokens.append(eos_token_id)
-            else:
-                all_tokens.extend(tokenizer.encode(text, add_special_tokens=False))
+                continue
+            target = val_tokens if is_validation(text) else train_tokens
+            target.extend(tokenizer.encode(text, add_special_tokens=False))
+            target.append(eos_token_id)
 
-    print(f"[INFO] Total tokens generated: {len(all_tokens):,}")
-    full_dataset = TextChunkDataset(all_tokens, max_length=max_length)
-    print(f"[INFO] Total 512-token chunks available: {len(full_dataset):,}")
-
-    # 90 / 10 train/validation split
-    train_size = int(0.9 * len(full_dataset))
-    val_size = len(full_dataset) - train_size
-    train_dataset, val_dataset = random_split(
-        full_dataset, 
-        [train_size, val_size],
-        generator=torch.Generator().manual_seed(42)
-    )
+    print(f"[INFO] Tokens: {len(train_tokens):,} train, {len(val_tokens):,} validation")
+    train_dataset = TextChunkDataset(train_tokens, max_length=max_length)
+    val_dataset = TextChunkDataset(val_tokens, max_length=max_length)
+    if not len(train_dataset) or not len(val_dataset):
+        raise ValueError('Not enough data for train and validation chunks.')
 
     print(f"[INFO] Train chunks: {len(train_dataset):,} | Validation chunks: {len(val_dataset):,}")
 
@@ -245,20 +254,21 @@ def test_and_verify(tokenizer, train_loader):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="TinyStories Data Pipeline & BPE Tokenizer")
+    parser = argparse.ArgumentParser(description="Cosmopedia data and BPE tokenizer")
     parser.add_argument("--samples", "-s", type=int, default=TARGET_NUM_SAMPLES,
-                        help=f"Number of stories to stream (default: {TARGET_NUM_SAMPLES})")
+                        help=f"Number of documents to stream (default: {TARGET_NUM_SAMPLES})")
     parser.add_argument("--retrain-tokenizer", action="store_true",
                         help="Force retraining of the 16k BPE tokenizer on the new dataset")
     args = parser.parse_args()
+    if args.samples < 2:
+        parser.error('--samples must be at least 2')
 
     print("+" * 60)
-    print("  TinyStories Pipeline & BPE Tokenizer Setup")
+    print("  Cosmopedia Pipeline & BPE Tokenizer Setup")
     print("+" * 60)
 
     ensure_dirs()
-    # 1. Download/Stream TinyStories
-    raw_file = download_or_stream_tinystories(num_samples=args.samples)
+    raw_file = download_or_stream_cosmopedia(num_samples=args.samples)
 
     # 2. Train or Load Tokenizer
     tokenizer = train_bpe_tokenizer(raw_file, vocab_size=VOCAB_SIZE, force_retrain=args.retrain_tokenizer)

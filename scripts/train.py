@@ -8,6 +8,10 @@ progress bars, auto-resume checkpointing, and validation tracking.
 
 import os
 import sys
+import math
+import hashlib
+import json
+import secrets
 import yaml
 from pathlib import Path
 
@@ -25,8 +29,17 @@ if str(PROJECT_ROOT) not in sys.path:
 # Import our data pipeline
 from scripts.prepare_data import prepare_dataloaders, RAW_DATA_DIR, TOKENIZER_DIR
 CONFIG_PATH = PROJECT_ROOT / "configs" / "model_config.yaml"
-CHECKPOINT_DIR = PROJECT_ROOT / "models" / "checkpoints"
+CHECKPOINT_DIR = PROJECT_ROOT / "models" / "checkpoints" / "rix-100m"
 LOG_DIR = PROJECT_ROOT / "logs"
+FINAL_DIR = PROJECT_ROOT / "models" / "final_models"
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
@@ -94,9 +107,9 @@ def evaluate(model, val_loader, device, eval_iters=50):
     model.train()
     return sum(losses) / len(losses)
 
-def main(verify_only=False, resume_checkpoint=None):
+def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, accumulation=None):
     print("+" * 60)
-    print("  Initializing Rix-17M Training Pipeline")
+    print("  Initializing Rix-100M Training Pipeline")
     print("+" * 60)
 
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,6 +117,10 @@ def main(verify_only=False, resume_checkpoint=None):
     
     config = load_config()
     train_cfg = config["training"]
+    if batch_size is not None:
+        train_cfg['batch_size'] = batch_size
+    if accumulation is not None:
+        train_cfg['gradient_accumulation_steps'] = accumulation
     
     hardware_cfg = config.get("hardware", {})
     device_name = hardware_cfg.get("device", "cuda")
@@ -123,12 +140,28 @@ def main(verify_only=False, resume_checkpoint=None):
         
     tokenizer = PreTrainedTokenizerFast.from_pretrained(str(TOKENIZER_DIR))
     
-    raw_path = config.get("data", {}).get("raw_file", "data/raw/tinystories_100000.txt")
+    raw_path = config.get("data", {}).get("raw_file", "data/raw/cosmopedia_middle_school.txt")
     raw_text_file = PROJECT_ROOT / raw_path
     
     if not raw_text_file.exists():
         print(f"[ERROR] Data file not found: {raw_text_file}. Run prepare_data.py first.")
         sys.exit(1)
+
+    identity = {
+        'data_sha256': file_hash(raw_text_file),
+        'tokenizer_sha256': file_hash(TOKENIZER_DIR / 'tokenizer.json'),
+        'config_sha256': hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(),
+        'planned_epochs': epochs,
+        'gpu_count': gpu_count if use_multi_gpu else min(gpu_count, 1),
+    }
+    run_id = resume_checkpoint.parent.name if resume_checkpoint else secrets.token_hex(5)
+    run_dir = CHECKPOINT_DIR / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    FINAL_DIR.mkdir(parents=True, exist_ok=True)
+    final_path = FINAL_DIR / f"100M{epochs}ep_model{run_id}.pt"
+    if final_path.exists() and not verify_only:
+        raise FileExistsError(f"Completed model already exists: {final_path}")
+    print(f"[INFO] Run ID: {run_id}; checkpoints: {run_dir}")
         
     print(f"[INFO] Using dataset: {raw_text_file.name}")
         
@@ -153,9 +186,8 @@ def main(verify_only=False, resume_checkpoint=None):
         weight_decay=float(train_cfg["weight_decay"])
     )
     
-    epochs = train_cfg["epochs"]
     grad_accum_steps = train_cfg["gradient_accumulation_steps"]
-    total_steps = (len(train_loader) // grad_accum_steps) * epochs
+    total_steps = math.ceil(len(train_loader) / grad_accum_steps) * epochs
     warmup_steps = train_cfg["warmup_steps"]
     
     scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps)
@@ -164,11 +196,15 @@ def main(verify_only=False, resume_checkpoint=None):
     global_step = 0
     start_epoch = 0
     batch_idx_start = 0
+    saved_rng = None
+    best_val_loss = float('inf')
 
     # Resume from checkpoint if requested
     if resume_checkpoint is not None:
         print(f"\n[INFO] Loading checkpoint state from: {resume_checkpoint}")
         ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=False)
+        if ckpt.get('identity') != identity:
+            raise ValueError('Checkpoint does not match the current dataset, tokenizer, configuration, epochs, or GPU count.')
         unwrap_model(model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -181,9 +217,10 @@ def main(verify_only=False, resume_checkpoint=None):
         if "epoch" in ckpt:
             start_epoch = ckpt["epoch"]
             # Calculate where in the epoch we were
-            steps_per_epoch = len(train_loader) // grad_accum_steps
-            steps_completed_in_epoch = global_step % steps_per_epoch
-            batch_idx_start = steps_completed_in_epoch * grad_accum_steps
+            batch_idx_start = ckpt['next_batch']
+        saved_rng = ckpt['rng_state'].cpu()
+        saved_cuda_rng = [state.cpu() for state in ckpt.get('cuda_rng_state', [])]
+        best_val_loss = ckpt.get('best_val_loss', float('inf'))
             
         print(f"[INFO] Successfully resumed! Starting from Step {global_step}, Epoch {start_epoch + 1}")
 
@@ -199,23 +236,34 @@ def main(verify_only=False, resume_checkpoint=None):
     eval_steps = 250  # Evaluate validation loss every 250 steps
     
     for epoch in range(start_epoch, epochs):
+        generator = torch.Generator().manual_seed(train_cfg.get('seed', 42) + epoch)
+        train_loader.sampler.generator = generator
+        train_loader.generator = generator
         epoch_iterator = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}", dynamic_ncols=True)
         
         for batch_idx, batch in enumerate(epoch_iterator):
             # Fast-forward if resuming mid-epoch
             if epoch == start_epoch and batch_idx < batch_idx_start:
                 continue
+
+            if saved_rng is not None:
+                torch.set_rng_state(saved_rng)
+                if device_type == 'cuda':
+                    torch.cuda.set_rng_state_all(saved_cuda_rng)
+                saved_rng = None
                 
-            input_ids = batch["input_ids"].to(device)
-            labels = batch["labels"].to(device)
+            input_ids = batch["input_ids"].to(device, non_blocking=True)
+            labels = batch["labels"].to(device, non_blocking=True)
+            group_start = (batch_idx // grad_accum_steps) * grad_accum_steps
+            group_size = min(grad_accum_steps, len(train_loader) - group_start)
             
             if device_type == "cuda" and train_cfg.get("fp16", True):
                 with torch.amp.autocast("cuda"):
                     outputs = model(input_ids, labels=labels)
-                    loss = outputs.loss.mean() / grad_accum_steps
+                    loss = outputs.loss.mean() / group_size
             else:
                 outputs = model(input_ids, labels=labels)
-                loss = outputs.loss.mean() / grad_accum_steps
+                loss = outputs.loss.mean() / group_size
             
             scaler.scale(loss).backward()
             
@@ -223,13 +271,16 @@ def main(verify_only=False, resume_checkpoint=None):
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg["max_grad_norm"])
                 
+                old_scale = scaler.get_scale()
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
+                if scaler.get_scale() < old_scale:
+                    continue
                 scheduler.step()
                 
                 global_step += 1
-                actual_loss = loss.item() * grad_accum_steps
+                actual_loss = loss.item() * group_size
                 
                 # Update progress bar and TensorBoard
                 epoch_iterator.set_postfix({"Loss": f"{actual_loss:.4f}", "LR": f"{scheduler.get_last_lr()[0]:.2e}"})
@@ -241,13 +292,24 @@ def main(verify_only=False, resume_checkpoint=None):
                     val_loss = evaluate(model, val_loader, device)
                     tb_writer.add_scalar("Validation/Loss", val_loss, global_step)
                     print(f"\n[Step {global_step}] Validation Loss: {val_loss:.4f}")
+                    if math.isfinite(val_loss) and val_loss < best_val_loss:
+                        best_val_loss = val_loss
+                        torch.save(unwrap_model(model).state_dict(), run_dir / 'best_model.pt')
+                        tokenizer.save_pretrained(str(run_dir / 'tokenizer'))
+                        print(f"[INFO] New best validation model saved to {run_dir / 'best_model.pt'}")
                 
                 # Periodic Checkpointing
                 if global_step % save_steps == 0:
-                    ckpt_path = CHECKPOINT_DIR / f"checkpoint_step_{global_step}.pt"
+                    ckpt_path = run_dir / f"checkpoint_step_{global_step}.pt"
                     save_dict = {
                         'step': global_step,
                         'epoch': epoch,
+                        'next_batch': batch_idx + 1,
+                        'planned_epochs': epochs,
+                        'identity': identity,
+                        'rng_state': torch.get_rng_state(),
+                        'cuda_rng_state': torch.cuda.get_rng_state_all() if device_type == 'cuda' else [],
+                        'best_val_loss': best_val_loss,
                         'model_state_dict': unwrap_model(model).state_dict(),
                         'optimizer_state_dict': optimizer.state_dict(),
                         'scheduler_state_dict': scheduler.state_dict(),
@@ -255,7 +317,9 @@ def main(verify_only=False, resume_checkpoint=None):
                     }
                     if hasattr(scaler, "state_dict"):
                         save_dict['scaler_state_dict'] = scaler.state_dict()
-                    torch.save(save_dict, ckpt_path)
+                    temporary_path = ckpt_path.with_suffix('.pt.partial')
+                    torch.save(save_dict, temporary_path)
+                    temporary_path.replace(ckpt_path)
                     print(f"\n[INFO] Checkpoint successfully saved to {ckpt_path.name}")
                 
                 if verify_only and global_step >= 5:
@@ -269,7 +333,6 @@ def main(verify_only=False, resume_checkpoint=None):
     tb_writer.close()
     
     # Final save (Raw PyTorch Checkpoint)
-    final_path = CHECKPOINT_DIR / "final_model.pt"
     save_dict = {
         'step': global_step,
         'epoch': epochs - 1,
@@ -280,7 +343,7 @@ def main(verify_only=False, resume_checkpoint=None):
     torch.save(save_dict, final_path)
     
     # Final save (Hugging Face Format - Needed for Ollama/GGUF Conversion)
-    hf_save_dir = CHECKPOINT_DIR / "Rix-17M-HF"
+    hf_save_dir = FINAL_DIR / f"100M{epochs}ep_model{run_id}-HF"
     unwrap_model(model).save_pretrained(str(hf_save_dir))
     tokenizer.save_pretrained(str(hf_save_dir))
     
@@ -290,19 +353,26 @@ def main(verify_only=False, resume_checkpoint=None):
 
 def find_latest_checkpoint():
     """Finds the most recent checkpoint in models/checkpoints/"""
-    ckpts = list(CHECKPOINT_DIR.glob("checkpoint_step_*.pt"))
+    ckpts = list(CHECKPOINT_DIR.glob("*/checkpoint_step_*.pt"))
     if not ckpts:
         return None
     # Sort by step number
-    return max(ckpts, key=lambda p: int(p.stem.split("_")[-1]))
+    return max(ckpts, key=lambda p: p.stat().st_mtime_ns)
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
+    parser.add_argument('--epochs', type=int, required=True, help='Total number of training epochs')
+    parser.add_argument('--batch-size', type=int, help='Global micro-batch across all GPUs')
+    parser.add_argument('--accumulation', type=int, help='Gradient accumulation steps')
     parser.add_argument("--verify", action="store_true", help="Run for 5 steps")
     parser.add_argument("--resume", "-r", type=str, nargs="?", const="latest", default=None,
                         help="Resume training from a checkpoint file, or 'latest' for the newest checkpoint")
     args = parser.parse_args()
+    if args.epochs < 1:
+        parser.error('--epochs must be positive')
+    if (args.batch_size is not None and args.batch_size < 1) or (args.accumulation is not None and args.accumulation < 1):
+        parser.error('--batch-size and --accumulation must be positive')
 
     # Pass resume path if requested
     resume_path = None
@@ -310,11 +380,12 @@ if __name__ == "__main__":
         if args.resume == "latest":
             resume_path = find_latest_checkpoint()
             if resume_path is None:
-                print("[WARNING] No previous checkpoints found in models/checkpoints/. Starting from scratch.")
+                parser.error('No 100M checkpoint found to resume.')
         else:
             resume_path = Path(args.resume)
             if not resume_path.exists():
                 print(f"[ERROR] Specified checkpoint not found: {resume_path}")
                 sys.exit(1)
 
-    main(verify_only=args.verify, resume_checkpoint=resume_path)
+    main(epochs=args.epochs, verify_only=args.verify, resume_checkpoint=resume_path,
+         batch_size=args.batch_size, accumulation=args.accumulation)
