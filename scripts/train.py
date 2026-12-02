@@ -12,6 +12,9 @@ import math
 import hashlib
 import json
 import secrets
+import copy
+import pickle
+import zipfile
 import yaml
 from pathlib import Path
 
@@ -40,6 +43,44 @@ def file_hash(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def atomic_torch_save(value, path):
+    """Write beside the destination, then replace it only after a complete save."""
+    temporary = path.with_name(path.name + '.partial')
+    torch.save(value, temporary)
+    temporary.replace(path)
+
+
+def load_recovery_checkpoint(path, identity, legacy_identity, allow_fallback=False):
+    """Try older checkpoints from the same run if the latest is unreadable."""
+    candidates = [path]
+    if allow_fallback:
+        latest_step = int(path.stem.removeprefix('checkpoint_step_'))
+        candidates.extend(sorted(
+            (p for p in path.parent.glob('checkpoint_step_*.pt') if p != path
+             and p.stem.removeprefix('checkpoint_step_').isdigit()
+             and int(p.stem.removeprefix('checkpoint_step_')) < latest_step),
+            key=lambda p: int(p.stem.removeprefix('checkpoint_step_')), reverse=True))
+    required = ('identity', 'model_state_dict', 'optimizer_state_dict',
+                'scheduler_state_dict', 'scaler_state_dict', 'rng_state',
+                'cuda_rng_state', 'step', 'epoch', 'next_batch')
+    errors = []
+    for candidate in candidates:
+        try:
+            state = torch.load(candidate, map_location='cpu', weights_only=False)
+            if not isinstance(state, dict) or any(key not in state for key in required):
+                raise ValueError('required recovery state is missing')
+        except (OSError, EOFError, RuntimeError, ValueError, KeyError, TypeError, ImportError, AttributeError, IndexError, OverflowError, pickle.UnpicklingError, zipfile.BadZipFile) as exc:
+            errors.append(f'{candidate.name}: {exc}')
+            print(f'[WARNING] Cannot read checkpoint {candidate}: {exc}')
+            continue
+        if state['identity'] not in (identity, legacy_identity):
+            raise ValueError('Checkpoint does not match the current dataset, tokenizer, configuration, epochs, or GPU count.')
+        if candidate != path:
+            print(f'[WARNING] Falling back to earlier checkpoint: {candidate}')
+        return candidate, state
+    raise RuntimeError('No readable recovery checkpoint found in this run: ' + '; '.join(errors))
 
 def load_config():
     with open(CONFIG_PATH, "r") as f:
@@ -107,7 +148,7 @@ def evaluate(model, val_loader, device, eval_iters=50):
     model.train()
     return sum(losses) / len(losses)
 
-def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, accumulation=None):
+def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, accumulation=None, resume_latest=False):
     print("+" * 60)
     print("  Initializing Rix-100M Training Pipeline")
     print("+" * 60)
@@ -154,6 +195,11 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
         'planned_epochs': epochs,
         'gpu_count': gpu_count if use_multi_gpu else min(gpu_count, 1),
     }
+    # Checkpoints created before retention was configurable lack this setting.
+    legacy_config = copy.deepcopy(config)
+    legacy_config.get('checkpointing', {}).pop('save_total_limit', None)
+    legacy_identity = dict(identity, config_sha256=hashlib.sha256(
+        json.dumps(legacy_config, sort_keys=True).encode()).hexdigest())
     run_id = resume_checkpoint.parent.name if resume_checkpoint else secrets.token_hex(5)
     run_dir = CHECKPOINT_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -202,9 +248,7 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
     # Resume from checkpoint if requested
     if resume_checkpoint is not None:
         print(f"\n[INFO] Loading checkpoint state from: {resume_checkpoint}")
-        ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=False)
-        if ckpt.get('identity') != identity:
-            raise ValueError('Checkpoint does not match the current dataset, tokenizer, configuration, epochs, or GPU count.')
+        resume_checkpoint, ckpt = load_recovery_checkpoint(resume_checkpoint, identity, legacy_identity, resume_latest)
         unwrap_model(model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -233,6 +277,9 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
     
     model.train()
     save_steps = config.get("checkpointing", {}).get("save_steps", 5000)
+    save_total_limit = config.get("checkpointing", {}).get("save_total_limit", 2)
+    if not isinstance(save_total_limit, int) or isinstance(save_total_limit, bool) or save_total_limit < 1:
+        raise ValueError('checkpointing.save_total_limit must be a positive integer')
     eval_steps = 250  # Evaluate validation loss every 250 steps
     
     for epoch in range(start_epoch, epochs):
@@ -293,9 +340,9 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
                     tb_writer.add_scalar("Validation/Loss", val_loss, global_step)
                     print(f"\n[Step {global_step}] Validation Loss: {val_loss:.4f}")
                     if math.isfinite(val_loss) and val_loss < best_val_loss:
-                        best_val_loss = val_loss
-                        torch.save(unwrap_model(model).state_dict(), run_dir / 'best_model.pt')
                         tokenizer.save_pretrained(str(run_dir / 'tokenizer'))
+                        atomic_torch_save(unwrap_model(model).state_dict(), run_dir / 'best_model.pt')
+                        best_val_loss = val_loss
                         print(f"[INFO] New best validation model saved to {run_dir / 'best_model.pt'}")
                 
                 # Periodic Checkpointing
@@ -317,10 +364,13 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
                     }
                     if hasattr(scaler, "state_dict"):
                         save_dict['scaler_state_dict'] = scaler.state_dict()
-                    temporary_path = ckpt_path.with_suffix('.pt.partial')
-                    torch.save(save_dict, temporary_path)
-                    temporary_path.replace(ckpt_path)
+                    atomic_torch_save(save_dict, ckpt_path)
                     print(f"\n[INFO] Checkpoint successfully saved to {ckpt_path.name}")
+                    checkpoints = sorted(run_dir.glob('checkpoint_step_*.pt'),
+                                         key=lambda path: int(path.stem.split('_')[-1]))
+                    for old_checkpoint in checkpoints[:-save_total_limit]:
+                        old_checkpoint.unlink()
+                        print(f"[INFO] Removed old checkpoint: {old_checkpoint.name}")
                 
                 if verify_only and global_step >= 5:
                     print("\n[SUCCESS] Verification complete. Stopping early.")
@@ -340,12 +390,11 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
         'optimizer_state_dict': optimizer.state_dict(),
         'scheduler_state_dict': scheduler.state_dict(),
     }
-    torch.save(save_dict, final_path)
-    
     # Final save (Hugging Face Format - Needed for Ollama/GGUF Conversion)
     hf_save_dir = FINAL_DIR / f"100M{epochs}ep_model{run_id}-HF"
     unwrap_model(model).save_pretrained(str(hf_save_dir))
     tokenizer.save_pretrained(str(hf_save_dir))
+    atomic_torch_save(save_dict, final_path)
     
     print(f"\n[INFO] Training complete!")
     print(f"  -> Raw PyTorch checkpoint saved to: {final_path}")
@@ -353,7 +402,8 @@ def main(epochs, verify_only=False, resume_checkpoint=None, batch_size=None, acc
 
 def find_latest_checkpoint():
     """Finds the most recent checkpoint in models/checkpoints/"""
-    ckpts = list(CHECKPOINT_DIR.glob("*/checkpoint_step_*.pt"))
+    ckpts = [path for path in CHECKPOINT_DIR.glob("*/checkpoint_step_*.pt")
+             if path.stem.removeprefix('checkpoint_step_').isdigit()]
     if not ckpts:
         return None
     # Sort by step number
@@ -388,4 +438,4 @@ if __name__ == "__main__":
                 sys.exit(1)
 
     main(epochs=args.epochs, verify_only=args.verify, resume_checkpoint=resume_path,
-         batch_size=args.batch_size, accumulation=args.accumulation)
+         batch_size=args.batch_size, accumulation=args.accumulation, resume_latest=args.resume == 'latest')

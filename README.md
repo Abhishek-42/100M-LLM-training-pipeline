@@ -141,6 +141,10 @@ Resume checks these inputs and restores the saved data position and random state
 
 On Kaggle, keep or save the checkpoint folder, raw data, and tokenizer together so they are available to the next session. The checkpoint interval is 2,000 **optimizer steps**, not batches or epochs. A session that ends before the first save has no periodic checkpoint to resume.
 
+Each run keeps the latest two recovery checkpoints. Once a new checkpoint is saved successfully, older recovery checkpoints in that run are deleted. `best_model.pt` is maintained separately and replaced when validation improves.
+
+With `--resume` (without a path), if the newest checkpoint cannot be read, the trainer tries an earlier checkpoint from the same run. A dataset, tokenizer, configuration, epoch, or GPU-count mismatch stops resume rather than falling back to a different run. Supplying a checkpoint path explicitly attempts only that file. Keep your dataset, tokenizer, and checkpoints backed up outside the Kaggle session.
+
 ### 6. Find models and checkpoints
 
 | Location | Contents |
