@@ -1,6 +1,13 @@
 # Virtual environment
 venv/
 .venv/
+.venv-cache/
+.venv-test/
+.venv-check/
+.pytest_cache/
+.ruff_cache/
+data/tokenized/tinystories*/
+*.zip
 env/
 
 # Python

@@ -1,77 +1,35 @@
-# ==============================================================================
-# LLM Training Configuration
-# ==============================================================================
-# This is a starter config for training a small GPT-style language model.
-# Adjust parameters based on your GPU memory and dataset size.
-
-# --- Model Architecture ---
 model:
-  type: "gpt2"
-  vocab_size: 16000             # 16k vocab saves ~6M parameters vs 32k/50k
-  hidden_size: 768
+  vocab_size: 8192
+  hidden_size: 512
   num_hidden_layers: 12
-  num_attention_heads: 12
-  intermediate_size: 3072
-  max_position_embeddings: 512  # 512 context window
-  dropout: 0.1
-  activation: "gelu_new"
+  num_attention_heads: 8
+  num_key_value_heads: 4
+  intermediate_size: 1536
+  max_position_embeddings: 512
+  attention_dropout: 0.0
 
-# --- Tokenizer ---
-tokenizer:
-  type: "bpe"
-  vocab_size: 16000
-  special_tokens:
-    - "<pad>"
-    - "<unk>"
-    - "<bos>"
-    - "<eos>"
-
-# --- Training ---
-training:
-  batch_size: 8                 # Global micro-batch across GPUs
-  gradient_accumulation_steps: 4 # Effective batch size = 32
-  learning_rate: 6.0e-4
-  weight_decay: 0.01
-  warmup_steps: 500
-  max_grad_norm: 1.0
-  fp16: true                    # Mixed-precision training
-  seed: 42
-
-  # Optimizer
-  optimizer: "adamw"
-  adam_beta1: 0.9
-  adam_beta2: 0.999
-  adam_epsilon: 1.0e-8
-
-  # Scheduler
-  lr_scheduler: "cosine"        # linear, cosine, cosine_with_restarts
-
-# --- Data ---
 data:
-  raw_file: "data/raw/cosmopedia_middle_school.txt"
-  train_file: "data/processed/train.txt"
-  val_file: "data/processed/val.txt"
-  max_seq_length: 512
-  preprocessing_num_workers: 4
+  dataset: roneneldan/TinyStories
+  revision: f54c09fd23315a6f9c86f9dc80f725de7d8f9c64
+  tokenizer_stories: 100000
+  workers: 2
 
-# --- Checkpointing ---
-checkpointing:
-  output_dir: "models/checkpoints"
-  save_steps: 2000
-  save_total_limit: 2           # Keep the latest two recovery checkpoints per run
-  resume_from_checkpoint: null  # Path to resume training
-
-# --- Logging ---
-logging:
-  log_dir: "logs/"
-  logging_steps: 10
-  report_to: "tensorboard"      # tensorboard, wandb, or both
-  wandb_project: "my-llm"
-  wandb_run_name: null          # Auto-generated if null
-
-# --- Hardware ---
-hardware:
-  device: "cuda"                # cuda or cpu
-  multi_gpu: "auto"             # Use every visible CUDA GPU when more than one is available
-  dataloader_num_workers: 4
-  pin_memory: true
+training:
+  seed: 42
+  target_tokens: 500000000
+  global_batch: 64
+  # Per device. Only divisors of global_batch / world_size are tested.
+  candidates: [8, 16, 32, 64]
+  learning_rate: 0.0005
+  min_lr_ratio: 0.1
+  warmup_ratio: 0.02
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+  max_grad_norm: 1.0
+  fp16: true
+  log_steps: 20
+  eval_steps: 250
+  eval_batches: 32
+  checkpoint_minutes: 30
+  # At the 70% and 90% marks, mix in enriched stories and reasoning examples.
+  curriculum: true

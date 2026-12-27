@@ -1,233 +1,158 @@
-# Rix-100M
+# Rix-42M
 
-Rix is a GPT-style language model training project. The current configuration builds a model of approximately **97.7 million parameters**, trained from scratch on a subset of SmolLM-Corpus. The earlier 17M model has a different architecture and cannot be resumed with this configuration.
+A 41,955,840-parameter English story model trained from scratch with PyTorch and Hugging Face Transformers. The default architecture is a bias-free Llama decoder with 12 layers, width 512, eight query heads, four KV heads, 1,536-wide SwiGLU, RoPE, RMSNorm and tied 8,192-token embeddings. The initial context is **512 tokens including the prompt and continuation**.
 
-Pretraining teaches text continuation. Conversation fine-tuning is a separate stage; neither stage guarantees factual or assistant-quality answers. Long-term memory requires an application that stores and supplies relevant conversation context.
+## How to train Rix-42M on Kaggle with two T4 GPUs
 
-## Model and training settings
+### 1. Prepare the notebook and source
 
-| Setting | Current value |
-| --- | --- |
-| Architecture | Decoder-only GPT-style Transformer |
-| Vocabulary | 16,000-token byte-level BPE |
-| Layers / hidden size / heads | 12 / 768 / 12 |
-| Context window | 512 tokens |
-| Dataset | `HuggingFaceTB/smollm-corpus`, `cosmopedia-v2`, filtered to `middle_school_students` |
-| Data split | Approximately 90% training and 10% validation, by document |
-| Default global micro-batch | 8 sequences across all GPUs |
-| Default gradient accumulation | 4 steps; effective batch size 32 |
-| Optimizer | AdamW with cosine learning-rate schedule |
-| GPU | CUDA when available; multiple visible GPUs are used automatically |
-| Periodic checkpoints | Every 2,000 optimizer steps |
+1. On your laptop, open a terminal in the project root and run `python scripts/bundle.py`. This creates `rix-source.zip` using only the Python standard library. Rebuild it after changing the source or configuration.
+2. Import [final_model.ipynb](final_model.ipynb) into Kaggle. Attach `rix-source.zip` as an input. The notebook uses this archive, so you can train without pushing to GitHub.
+3. Select **two T4 GPUs** and enable internet for dependency installation and the first TinyStories download.
+4. In **section 1**, leave `PREVIOUS = None` for a new run. Leave `SOURCE = None` if exactly one file named `rix-source.zip` is visible under `/kaggle/input/`. If there are multiple copies, set `SOURCE` to the exact path of the archive you want.
 
-The number of documents is not the number of tokens. Preparation prints the actual training and validation token counts. GPU memory use and training time must be measured on the target hardware.
+### 2. Choose a pilot or full training run
 
-## Command reference
+Edit **section 4** before running the notebook.
 
-Run these commands from the project root, the directory containing `scripts/` and `configs/`. In a Kaggle notebook, put `!` before a shell command, for example `!python scripts/train.py --epochs 10`. Notebook Python code, such as `import torch`, does not use `!`.
+| Setting | Short pilot | Full training |
+|---|---:|---:|
+| `SAMPLES` | `10_000` | `None` |
+| `TOKENS` | `1_000_000` | `500_000_000` |
+| `MINUTES` | `None` | `None` or a time limit |
 
-### 1. Set up the environment
+I recommend the pilot first to verify the GPUs and estimate throughput. **Start the full run in a fresh working directory with `PREVIOUS = None`.** The pilot cache and checkpoint belong to a different dataset and token budget.
 
-On Windows PowerShell, create and activate a virtual environment:
+For a planned pause, set `MINUTES` to the number of training minutes available. For example, `MINUTES = 180` requests a pause after about three hours of training. Leave time for data preparation, GPU tests, validation, checkpoint writes and saving outputs.
 
-```powershell
-python -m venv venv
-.\venv\Scripts\activate
-```
+### 3. Run the notebook in order
 
-Install a CUDA-enabled PyTorch build appropriate for your system, then install the project dependencies. For the CUDA 12.4 build shown in the original setup:
+| Notebook sections | What to check |
+|---|---|
+| 1–3 · Setup | Section 3 must report two CUDA devices. If it fails, check the accelerator selection before continuing. |
+| 4–7 · Data and model | Expect `Fresh run` or `Resume`, the training and validation story counts, the vocabulary size and 41,955,840 model parameters. |
+| 8 · GPU check | A fresh run performs two temporary updates on both GPUs, testing checkpoint recovery, validation, export and generation. |
+| 9 · Training | The trainer benchmarks per-GPU batch sizes on a fresh run or restores the saved size on resume. Watch loss, throughput, ETA and GPU utilization. |
+| 10–12 · Evaluation and download | A completed run evaluates the model, generates a sample and packages the final weights. A paused run skips these steps. |
 
-```powershell
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-pip install -r requirements.txt
-```
+Section 9 launches both GPUs with one command. You do not need to start a second training process manually.
 
-On Kaggle, select a GPU accelerator in notebook settings. Check the environment and available GPUs:
+### 4. Save progress and resume in another session
+
+**Save the notebook outputs before ending the session.** The trainer replaces `latest.pt` about every 30 minutes, at a planned pause and on completion. A checkpoint in a discarded working directory cannot be recovered.
+
+1. Keep the original source archive and the saved output containing both `models/checkpoints/latest.pt` and `data/tokenized/tinystories/`.
+2. In a new session, attach the same source archive and the previous output. In **section 1**, point `PREVIOUS` to the directory that contains both `models/` and `data/`. Replace the example input name below with your actual path.
+
+   ```python
+   PREVIOUS = Path('/kaggle/input/previous-rix-output')
+   ```
+
+3. Keep the same two GPUs, training configuration, `SAMPLES` and total `TOKENS`. You can change `MINUTES` for the new session. Do not subtract already processed tokens from the target.
+4. Run the notebook from the top. Check that section 4 prints `Resume` and section 9 reports the next update. If you expected a resume and see `Fresh run`, stop before section 9 and check the input path.
+
+### 5. Download the trained model
+
+For the first completed base run, look under `/kaggle/working/` for these files.
+
+| Output | Purpose |
+|---|---|
+| `Rix-42M-Base-v1.zip` | Download and extract on your laptop for local inference. |
+| `models/final_models/Rix-42M-Base-v1/` | Keep the complete model and tokenizer together for future fine-tuning. |
+| `models/checkpoints/latest.pt` | Retained training state. Keep the matching token cache with it. |
+| `evaluation.json` | Validation metrics, continuation checks and generated samples. |
+
+Keep a copy of each final model you want to retain. The recovery step copies the active checkpoint and cache only. It leaves older final models in their original saved outputs.
+
+## Command-line setup
+
+Use Python 3.11 or 3.12 and a compatible PyTorch build. On Kaggle keep the accelerator-enabled installation. For the laptop install the CUDA build that supports your GPU or use CPU PyTorch. Run commands at the repository root, inside a virtual environment.
 
 ```bash
+python -m pip install -r requirements.txt
 python scripts/verify_setup.py
-nvidia-smi
+python scripts/prepare_data.py
+python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/smoke.py
+python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/train.py
 ```
 
-Or check PyTorch from a notebook cell:
+For one GPU or CPU use `python scripts/train.py`. A laptop is primarily an inference target. On low-memory hardware use `--batch-size 1 --workers 0` or `--cpu` for a small smoke test. The full training budget is intended for Kaggle.
 
-```python
-import torch
-print('CUDA available:', torch.cuda.is_available())
-print('GPU count:', torch.cuda.device_count())
-for i in range(torch.cuda.device_count()):
-    print(i, torch.cuda.get_device_name(i))
+### Data and curriculum
+
+The [TinyStories dataset](https://huggingface.co/datasets/roneneldan/TinyStories) is pinned to a revision in `configs/model_config.yaml`. Observe its dataset license if redistributing data. Preparation streams validation first, filters empty or highly repetitive text, and removes matches after case, whitespace and punctuation normalization. This catches formatting variants, not all paraphrases. It preserves paragraph boundaries and trains byte BPE using training stories alone. Each story gets BOS and EOS. Dense packing can split stories across blocks and permits attention across story boundaries. Unused final partial blocks are excluded.
+
+The unsigned 16-bit token cache includes the tokenizer, split counts and SHA-256 checksums. Reuse the exact cache across sessions. To prepare a different sample, select a separate directory with `--cache` and use that path for all related commands. A very small pilot may learn fewer than 8,192 tokens. Its weights are for pipeline testing only.
+
+- First 70% of updates sample shuffled story blocks.
+- Next 20% mix in approximately 25% extra draws from TinyStories blocks containing temporal or causal markers.
+- Last 10% mix roughly 75% ordinary stories, 15% selected stories and 10% simple synthetic examples about object movement, relative ordering, negation and ownership.
+
+Set `training.curriculum: false` for pure TinyStories. The enrichment is experimental. Validate it before crediting it with reasoning improvements. The token budget counts input positions and rounds up to full updates. Repeated passes may be needed depending on the measured corpus size.
+
+### Training controls
+
+| Option | Effect |
+|---|---|
+| `--tokens 500000000` | Total planned input positions for the entire run, including prior progress |
+| `--batch-size 16` | Per-worker microbatch, bypass tuning. Must divide the global batch divided by worker count |
+| `--benchmark` | Probe eligible per-device sizes and exit without writing weights |
+| `--try-compile` | Also probe compiled execution on a fresh tuned run. Eager remains the default |
+| `--stop-after 250` | Save and pause after 250 more updates |
+| `--minutes 60` | Save and pause after approximately 60 training minutes |
+| `--resume` | Require a local recovery file. Without this flag an existing slot resumes automatically |
+| `--resume PATH` | Read a trusted external checkpoint into an empty output location |
+| `--new-run` | Start fresh and replace the active recovery slot at the next successful save |
+| `--output PATH` | Choose a models root for an independent experiment |
+| `--no-tensorboard` | Disable TensorBoard files. By default use `tensorboard --logdir logs` |
+
+The default update holds 64 × 512 = 32,768 positions across both GPUs. Each T4 benchmarks 8, 16 and 32 sequences using FP16, backward and a zero-learning-rate optimizer step. The slowest worker determines the score. The probe excludes DDP communication and data loading, so measure actual training speed too. DDP synchronizes gradients only at the end of accumulation. Validation uses fixed evenly spaced blocks and globally weighted loss. Training uses AdamW, 2% warmup, cosine decay to 10% of the peak, and gradient clipping. Nonfinite losses abort training. Overflowing gradients cause a retry on the same data at a lower loss scale.
+
+### Recovery and deployment
+
+```text
+models/
+  checkpoints/latest.pt
+  final_models/Rix-42M-Base-v1/
+    model.safetensors
+    config.json
+    generation_config.json
+    tokenizer.json
+    tokenizer_config.json
+    chat_template.jinja
+    training_summary.json
 ```
 
-The trainer prints `[INFO] Using device: cuda` when it selects CUDA. With two GPUs it also prints a multi-GPU message. A warning from another library about CUDA does not by itself establish whether PyTorch can use the GPU.
+Rank zero saves every 30 minutes at update boundaries, at a scheduled pause and at completion. It writes a temporary file, syncs it, checks the archive and reloads the recovery state before replacing the previous slot. Allow disk space for **two recovery files during replacement**. Only `latest.pt` is retained. There is no numbered or best-model backup. Avoid simultaneous independent jobs in the same output directory.
 
-### 2. Prepare the dataset and tokenizer
+The slot holds FP32 weights, optimizer, scheduler, gradient scaler, rank-specific RNG states, configuration, data identity, progress and metrics. Data position is derived from completed updates and a deterministic global permutation. The original config, precision, device count, and cache must match. If a job is interrupted, rerun with the same total budget. CUDA operations can still introduce numerical differences. A completed run is idempotent and can restore a missing export from its final checkpoint. Final weights are the **last** trained weights in FP16, not the optimizer state. Existing final folders are versioned and never deliberately replaced. Earlier GPT-2 weights are incompatible and left untouched.
 
-Enable internet access if using Kaggle, then stream a starting sample of 10,000 documents:
+### Generation, evaluation and comparison
 
 ```bash
-python scripts/prepare_data.py --samples 10000
+python scripts/generate.py "Once upon a time" --model models/final_models/Rix-42M-Base-v1 --tokens 100
+python scripts/evaluate_model.py --model models/final_models/Rix-42M-Base-v1 --report evaluation.json
+python scripts/export.py models/final_models/Rix-42M-Base-v1
+python scripts/research_feedback.py --steps 100 --batch-size 4
 ```
 
-The script filters for `middle_school_students`, saves the text at `data/raw/cosmopedia_middle_school.txt`, creates or reuses the tokenizer in `models/tokenizer/`, and prints token and chunk counts. Change `--samples` to request a different document count **when downloading a new dataset**. If the completed data file already exists, it is reused and `--samples` does not change it.
+Generation streams tokens using the KV cache. Use `--temperature 0` for greedy decoding, or adjust `--top-k`, `--top-p` and `--repetition-penalty`. Inference needs only the extracted model folder. Evaluation also requires the matching cache. It measures token-weighted loss, perplexity, eight matched continuation preferences, repetition and sample latency. A 32-token copy check covers only the first generated span of each sample. Read the generated samples for grammar and consistency. These small probes cannot establish general reasoning or memorization rates. The research script runs an independent, same-data GPT-2 comparison on one device with no checkpoint writes.
 
-If a download is interrupted, the `.partial` file is retained. Inspect it and move or delete it before trying a fresh download. To create a new dataset sample, first move the existing completed data file elsewhere.
-
-The script reuses an existing tokenizer by default. To train a new tokenizer, first move the **entire existing tokenizer folder** to a safe location, then run:
+### Later chat fine-tuning
 
 ```bash
-python scripts/prepare_data.py --samples 10000 --retrain-tokenizer
+python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/finetune_chat.py --base models/final_models/Rix-42M-Base-v1 --messages conversations.jsonl --epochs 3 --new-run
+python scripts/generate.py "Where is my ball?" --model models/final_models/Rix-42M-Chat-v1 --chat
 ```
 
-Keep each trained model and its exact tokenizer together. Replacing a tokenizer can make existing model weights produce incorrect output even if their vocabulary sizes match.
+Omit `--new-run` on resume. Starting a new stage reuses the single recovery slot while keeping final model folders. If the base recovery slot must also be kept separately, use a separate output root. Each JSONL row contains a `messages` array of objects with `role` (system, user or assistant) and `content`. Without a file the script streams a subset of `HuggingFaceTB/smol-smoltalk`. Full fine-tuning masks everything except assistant responses and end-of-turn tokens. Overlength conversations are excluded. Chat budgets count padded positions. The base model is a text continuation model. Persistent chat memory, longer-context training, LoRA and GGUF conversion are future application work.
 
-### 3. Check and benchmark before a long run
-
-Run the five-step check with the intended total epoch count:
+### Verification
 
 ```bash
-python scripts/train.py --epochs 10 --verify
+python -m pip install pytest nbformat
+python -m pytest -q
+python scripts/smoke.py --cpu
 ```
 
-For two T4s, compare the default settings with a larger global micro-batch while keeping the effective batch size at 32:
-
-```bash
-python scripts/train.py --epochs 10 --batch-size 16 --accumulation 2 --verify
-```
-
-The progress display reports batches per second. Compare settings on the same hardware and data; multiply batches per second by the global batch size and 512 to approximate input tokens per second. `--verify` performs five optimizer steps and stops without saving a trained model. Monitor memory with `nvidia-smi`; if a run runs out of memory, choose a smaller batch. High VRAM usage alone does not guarantee better speed.
-
-These checks do not guarantee that a full run will finish within a Kaggle session or a 24-hour budget. Estimate active training time from the printed training-token count, selected epochs, and measured tokens per second; allow additional time for validation, data loading, and checkpoint saves.
-
-### 4. Start training
-
-Choose the number of epochs in the command:
-
-```bash
-python scripts/train.py --epochs 10
-```
-
-For a run with custom batch settings:
-
-```bash
-python scripts/train.py --epochs 10 --batch-size 16 --accumulation 2
-```
-
-Both commands start a new model from random weights. The trainer prints a run ID and automatically uses multiple visible CUDA GPUs. A larger batch is not guaranteed to be faster: compare it with the five-step check. The model is much larger than Rix-17M, so the old 4 GB VRAM estimate does not apply.
-
-Validation runs every 250 optimizer steps. The best observed validation weights are saved in the run folder. Monitor validation loss: if it stops improving or rises, more epochs may not help. The best epoch cannot be known before measuring it.
-
-### 5. Resume an interrupted run
-
-To resume the most recently saved periodic checkpoint:
-
-```bash
-python scripts/train.py --epochs 10 --resume
-```
-
-To select a specific run and checkpoint, replace the example ID and step with your own:
-
-```bash
-python scripts/train.py --epochs 10 --resume models/checkpoints/rix-100m/a1b2c3d4e5/checkpoint_step_2000.pt
-```
-
-Use the same epoch count, dataset, tokenizer, configuration, GPU count, batch size, and accumulation settings as the original run. For example, if you started with custom batch settings, include them again:
-
-```bash
-python scripts/train.py --epochs 10 --batch-size 16 --accumulation 2 --resume
-```
-
-Resume checks these inputs and restores the saved data position and random state. Exact results can still differ across hardware or library versions. `--resume` selects the most recently modified periodic checkpoint across runs; use an explicit path when multiple experiments exist. It cannot resume until a periodic checkpoint has been saved.
-
-On Kaggle, keep or save the checkpoint folder, raw data, and tokenizer together so they are available to the next session. The checkpoint interval is 2,000 **optimizer steps**, not batches or epochs. A session that ends before the first save has no periodic checkpoint to resume.
-
-Each run keeps the latest two recovery checkpoints. Once a new checkpoint is saved successfully, older recovery checkpoints in that run are deleted. `best_model.pt` is maintained separately and replaced when validation improves.
-
-With `--resume` (without a path), if the newest checkpoint cannot be read, the trainer tries an earlier checkpoint from the same run. A dataset, tokenizer, configuration, epoch, or GPU-count mismatch stops resume rather than falling back to a different run. Supplying a checkpoint path explicitly attempts only that file. Keep your dataset, tokenizer, and checkpoints backed up outside the Kaggle session.
-
-### 6. Find models and checkpoints
-
-| Location | Contents |
-| --- | --- |
-| `models/checkpoints/rix-100m/<run-id>/checkpoint_step_<step>.pt` | Periodic model, optimizer, scheduler, scaler, and recovery state |
-| `models/checkpoints/rix-100m/<run-id>/best_model.pt` | Weights with the lowest observed validation loss in that run |
-| `models/checkpoints/rix-100m/<run-id>/tokenizer/` | Tokenizer saved with the best weights |
-| `models/final_models/100M<epochs>ep_model<run-id>.pt` | Completed model checkpoint |
-| `models/final_models/100M<epochs>ep_model<run-id>-HF/` | Hugging Face model export and matching tokenizer |
-| `logs/` | TensorBoard training logs |
-
-The final name includes a random run ID, for example `100M10ep_modela1b2c3d4e5.pt`. Use the ID printed by your own run; the ID in the examples is a placeholder. Model checkpoints, final-model files, data, and logs are ignored by Git. Save them separately from the repository.
-
-List files on Kaggle/Linux:
-
-```bash
-ls -lh models/final_models
-ls -lh models/checkpoints/rix-100m
-```
-
-In Windows PowerShell:
-
-```powershell
-Get-ChildItem models\final_models
-Get-ChildItem models\checkpoints\rix-100m -Recurse
-```
-
-### 7. Generate text
-
-Make sure `models/tokenizer/` contains the **exact tokenizer used to train the model**. Replace the example filename with the actual file printed by your run:
-
-```bash
-python scripts/generate.py --checkpoint models/final_models/100M10ep_modela1b2c3d4e5.pt --tokens 120 --temp 0.7 "The sun is"
-```
-
-To try the best validation weights instead, use the appropriate run ID:
-
-```bash
-python scripts/generate.py --checkpoint models/checkpoints/rix-100m/a1b2c3d4e5/best_model.pt --tokens 120 --temp 0.7 "The sun is"
-```
-
-`--tokens` controls the maximum number of new tokens, `--temp` controls sampling temperature, and `--top_k` changes the sampling cutoff. The prompt plus generated tokens must fit the model's 512-token context. A model without conversation fine-tuning will normally continue text rather than answer like an assistant.
-
-### 8. Fine-tune for conversation
-
-The fine-tuning script downloads `HuggingFaceTB/smol-smoltalk`, selects up to 20,000 examples, and skips conversations exceeding the context limit. It needs the base model and its exact tokenizer:
-
-```bash
-python scripts/finetune_chat.py --checkpoint models/final_models/100M10ep_modela1b2c3d4e5.pt
-```
-
-Change the sample count, epochs, batch size, or learning rate if needed:
-
-```bash
-python scripts/finetune_chat.py --checkpoint models/final_models/100M10ep_modela1b2c3d4e5.pt --samples 20000 --epochs 3 --batch-size 8 --learning-rate 0.00005
-```
-
-By default, the best and final fine-tuned weights are written to `models/checkpoints/chat/`; use `--output` to choose a separate folder for each experiment. Existing files in that output folder may be overwritten. The fine-tuning script does not resume an interrupted run. It saves the tokenizer with the best weights, but `generate.py` reads its tokenizer from `models/tokenizer/`, so ensure that folder contains the matching tokenizer.
-
-For a prompt with the same user/assistant layout, a PowerShell example is:
-
-```powershell
-$chatPrompt = "User: Hello!`nAssistant: "
-python scripts/generate.py --checkpoint models/checkpoints/chat/best_model.pt --tokens 80 $chatPrompt
-```
-
-This is a text-generation example, not a persistent chat interface. Conversation history must be supplied in the prompt and kept within the context limit.
-
-### 9. Monitor and inspect
-
-Start TensorBoard in a terminal and open the address printed by the command:
-
-```bash
-tensorboard --logdir logs
-```
-
-For the full options supported by each script:
-
-```bash
-python scripts/prepare_data.py --help
-python scripts/train.py --help
-python scripts/finetune_chat.py --help
-python scripts/generate.py --help
-```
-
-`scripts/model_from_scratch.py` is a separate educational 17M simulation with random data, not the current 100M training pipeline. `scripts/research_feedback.py` produces simulated metrics. The older `scripts/evaluate_model.py` expects FineWeb file names and is not yet adapted to the current Cosmopedia dataset; use the training validation loss and prompt tests for the current workflow.
+The tests build temporary fixtures without downloading a corpus. The smoke script needs a prepared cache. It runs the actual 42M model and discards test weights after verification.
