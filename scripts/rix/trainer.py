@@ -36,12 +36,26 @@ from .storage import (
 )
 
 
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
+
+
 def parser(chat=False):
     p = argparse.ArgumentParser(description="Rix training. Defaults to auto-resume.")
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     p.add_argument("--output", type=Path, default=ROOT / "models")
     p.add_argument("--cache", type=Path, default=ROOT / "data/tokenized/tinystories")
-    p.add_argument("--tokens", type=int)
+    budget = p.add_mutually_exclusive_group()
+    budget.add_argument("--tokens", type=positive_int, help="Total input positions for the whole run")
+    budget.add_argument(
+        "--epochs",
+        type=positive_int,
+        default=3 if chat else None,
+        help="Total training epochs across all sessions (default for chat: 3)",
+    )
     p.add_argument("--batch-size", type=int, help="Per-device microbatch, bypasses tuning")
     p.add_argument("--workers", type=int)
     p.add_argument("--cpu", action="store_true")
@@ -59,7 +73,6 @@ def parser(chat=False):
         p.add_argument("--base", type=Path, required=True)
         p.add_argument("--messages", type=Path, help="Local JSONL with a messages array")
         p.add_argument("--samples", type=int, default=20000)
-        p.add_argument("--epochs", type=int, default=3)
         p.add_argument("--learning-rate", type=float, default=0.00005)
     return p
 
@@ -115,6 +128,31 @@ def update(model, batches, opt, scheduler, scaler, rt, t, amp):
     raise FloatingPointError("Repeated gradient overflow")
 
 
+def plan_training(args, t, train_size, context, saved):
+    """Resolve an explicit budget or inherit it on a base-model restart."""
+    batch = t["global_batch"]
+    if hasattr(args, "base"):
+        # prepare_chat already sets the supervised budget from its filtered examples.
+        if args.tokens is not None:
+            t["target_tokens"] = args.tokens
+    else:
+        epochs, tokens = args.epochs, args.tokens
+        if saved is not None and epochs is None and tokens is None:
+            prior = saved["settings"]["training"]
+            epochs = prior.get("epochs")
+            tokens = prior["target_tokens"]
+        if epochs is not None:
+            # One global update includes every rank and accumulation microstep.
+            # Round once per epoch, keeping the last partial global batch in that epoch.
+            t["epochs"] = epochs
+            t["target_tokens"] = epochs * train_size * context
+            per_epoch = math.ceil(train_size / batch)
+            return epochs * per_epoch, per_epoch
+        if tokens is not None:
+            t["target_tokens"] = tokens
+    return math.ceil(t["target_tokens"] / (context * batch)), None
+
+
 def run(args, rt):
     cfg = read_config(args.config)
     t = cfg["training"]
@@ -146,10 +184,23 @@ def run(args, rt):
         val = PackedStories(args.cache, context, "validation")
         data_id = fingerprint(meta)
         stage = "Base"
-    if args.tokens is not None:
-        t["target_tokens"] = args.tokens
+    slot = args.output / "checkpoints/latest.pt"
+    finals = args.output / "final_models"
+    source = slot if args.resume in (None, Path("latest")) else args.resume
+    if args.resume is not None and not source.is_file():
+        raise FileNotFoundError(source)
+    if args.resume and slot.exists() and source.resolve() != slot.resolve():
+        raise ValueError("A local latest.pt already exists. Use it or choose a separate --output.")
+    saved = None
+    if source.exists() and not args.new_run and not args.benchmark:
+        saved = read_checkpoint(source)
+    steps, per_epoch = plan_training(args, t, len(train), context, saved)
     per_update = context * t["global_batch"]
-    steps = math.ceil(t["target_tokens"] / per_update)
+    if per_epoch:
+        rt.log(
+            f"{t['epochs']} epochs | {len(train):,} packed training blocks | "
+            f"{per_epoch:,} updates/epoch | {steps * per_update:,} scheduled input positions"
+        )
     rt.log(
         f"{stage} | {sum(p.numel() for p in model.parameters()):,} parameters | "
         f"{rt.world} x {rt.device.type} | {steps:,} steps | {per_update:,} input slots/update"
@@ -164,17 +215,13 @@ def run(args, rt):
         "format": 1,
     }
     identity = fingerprint(settings)
-    slot = args.output / "checkpoints/latest.pt"
-    finals = args.output / "final_models"
-    source = slot if args.resume in (None, Path("latest")) else args.resume
-    if args.resume is not None and not source.is_file():
-        raise FileNotFoundError(source)
-    if args.resume and slot.exists() and source.resolve() != slot.resolve():
-        raise ValueError("A local latest.pt already exists. Use it or choose a separate --output.")
-    saved = None
     model.to(rt.device)
-    if source.exists() and not args.new_run and not args.benchmark:
-        saved = read_checkpoint(source, identity)
+    if saved is not None:
+        if saved["identity"] != identity:
+            raise ValueError(
+                "Checkpoint mismatch. Resume with the original epochs or tokens, configuration, "
+                "cache and number of workers. Use a separate --output for a new experiment."
+            )
         model.load_state_dict(saved.pop("model"))
         name = saved["name"]
         if Path(name).name != name or not name.startswith(f"Rix-42M-{stage}-v"):
@@ -187,7 +234,23 @@ def run(args, rt):
                     model,
                     tok,
                     finals / name,
-                    {k: saved[k] for k in ("settings", "step", "tokens", "metrics", "name", "identity")},
+                    {
+                        k: saved[k]
+                        for k in (
+                            "settings",
+                            "step",
+                            "tokens",
+                            "metrics",
+                            "name",
+                            "identity",
+                            "complete",
+                            "micro",
+                            "epochs",
+                            "completed_epochs",
+                            "steps_per_epoch",
+                        )
+                        if k in saved
+                    },
                 )
             rt.log(f"Already complete: {finals / name}")
             rt.barrier()
@@ -218,7 +281,7 @@ def run(args, rt):
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: lr_factor(s, steps, t))
     scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=1024)
     start, metrics = 0, {}
-    if saved:
+    if saved is not None:
         start, metrics = saved["step"], saved["metrics"]
         if not 0 <= start < steps or saved["tokens"] != start * per_update:
             raise ValueError("Inconsistent checkpoint position")
@@ -253,9 +316,15 @@ def run(args, rt):
     try:
         for step in range(start + 1, steps + 1):
             batches = [next(stream).to(rt.device, non_blocking=True) for _ in range(accum)]
+            applied_lr = optimizer.param_groups[0]["lr"]
             loss, norm = update(wrapped, batches, optimizer, scheduler, scaler, rt, t, amp)
             loss_sum += loss
             complete = step == steps
+            epoch_end = per_epoch is not None and step % per_epoch == 0
+            progress = ""
+            if per_epoch:
+                epoch_index, offset = divmod(step - 1, per_epoch)
+                progress = f"Epoch {epoch_index + 1}/{t['epochs']} ({offset + 1}/{per_epoch}) | "
             # Rank zero alone makes clock-based decisions. Every worker takes the same branch.
             if step % 10 == 0 or complete or (args.stop_after and step - start >= args.stop_after):
                 if rt.primary:
@@ -271,18 +340,18 @@ def run(args, rt):
                 due, pause = flags.tolist()
             else:
                 due = pause = False
-            if step % t["log_steps"] == 0 or complete or pause or step == start + 1:
+            if step % t["log_steps"] == 0 or complete or epoch_end or pause or step == start + 1:
                 avg = rt.reduce(loss_sum).item() / (rt.world * (step - logged))
                 rate = (step - logged) * per_update / max(1e-6, time.monotonic() - last_log)
                 metrics.update(
                     loss=avg,
                     grad_norm=norm.item(),
-                    lr=scheduler.get_last_lr()[0],
+                    lr=applied_lr,
                     tokens_per_second=rate,
                     eta_minutes=(steps - step) * per_update / rate / 60,
                 )
                 rt.log(
-                    f"{step}/{steps} | {step * per_update:,} slots | loss {avg:.4f} | "
+                    f"{progress}{step}/{steps} | {step * per_update:,} slots | loss {avg:.4f} | "
                     f"lr {metrics['lr']:.3g} | norm {metrics['grad_norm']:.2f} | "
                     f"{rate:,.0f} slots/s | ETA {metrics['eta_minutes']:.1f} min"
                 )
@@ -293,14 +362,14 @@ def run(args, rt):
                 if writer:
                     for key in ("loss", "grad_norm", "lr", "tokens_per_second", "eta_minutes"):
                         writer.add_scalar("train/" + key, metrics[key], step)
-            if step % t["eval_steps"] == 0 or complete:
+            if step % t["eval_steps"] == 0 or epoch_end or complete:
                 result = validate(model, val, micro, t["eval_batches"], rt, amp)
                 metrics.update(result)
-                rt.log("Evaluation", result)
+                rt.log(progress + "Evaluation", result)
                 if writer:
                     for key, value in result.items():
                         writer.add_scalar("eval/" + key, value, step)
-            if due or complete or pause:
+            if due or epoch_end or complete or pause:
                 info = {
                     "identity": identity,
                     "settings": settings,
@@ -311,6 +380,10 @@ def run(args, rt):
                     "complete": complete,
                     "metrics": metrics,
                 }
+                if per_epoch:
+                    info.update(
+                        epochs=t["epochs"], completed_epochs=step // per_epoch, steps_per_epoch=per_epoch
+                    )
                 checkpoint(rt, slot, model, optimizer, scheduler, scaler, info)
                 last_save = time.monotonic()
                 if complete and rt.primary:

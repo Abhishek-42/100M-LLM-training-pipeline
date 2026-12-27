@@ -241,18 +241,20 @@ class BatchPlan:
         total, seed = self.t["global_batch"], self.t["seed"]
         local = total // self.world
         n = self.lengths[0]
-        epoch, offset = divmod(self.start * total, n)
-        order = np.random.default_rng(seed + epoch).permutation(n)
+        # Epoch runs pad the final update from the same permutation. Legacy token
+        # runs continue directly into the next permutation even within a batch.
+        span = ((n + total - 1) // total) * total if self.t.get("epochs") else n
+        active_epoch = None
         for step in range(self.start, self.steps):
             batch = []
             while len(batch) < total:
+                epoch, offset = divmod(step * total + len(batch), span)
+                if active_epoch != epoch:
+                    order = np.random.default_rng(seed + epoch).permutation(n)
+                    active_epoch = epoch
+                offset %= n
                 take = min(total - len(batch), n - offset)
                 batch.extend((0, int(i)) for i in order[offset : offset + take])
-                offset += take
-                if offset == n:
-                    epoch += 1
-                    offset = 0
-                    order = np.random.default_rng(seed + epoch).permutation(n)
             if self.t["curriculum"] and step >= 0.7 * self.steps:
                 rng = random.Random(seed + step)
                 for j in range(total):

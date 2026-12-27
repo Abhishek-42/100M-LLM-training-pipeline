@@ -21,7 +21,7 @@ from rix.core import build_model, digest, get_tokenizer, load_model, read_config
 from rix.data import BatchPlan, PackedStories, prepare, verify_cache
 from rix.runtime import Runtime, tune
 from rix.storage import package, read_checkpoint, replace_checkpoint
-from rix.trainer import parser, run
+from rix.trainer import parser, plan_training, run
 
 
 @pytest.fixture(scope="module")
@@ -239,8 +239,8 @@ def distributed_worker(rank, rendezvous, args):
     torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
     rt = Runtime(True)
     try:
-        run(parser().parse_args(args + ["--stop-after", "2"]), rt)
-        run(parser().parse_args(args), rt)
+        run(parser().parse_args(args + ["--epochs", "2", "--stop-after", "2"]), rt)
+        run(parser().parse_args(args + ["--resume"]), rt)
     finally:
         rt.close()
 
@@ -252,4 +252,78 @@ def test_two_workers(example, tmp_path):
     torch.multiprocessing.spawn(distributed_worker, args=((tmp_path / "init").as_uri(), args), nprocs=2)
     state = read_checkpoint(tmp_path / "checkpoints/latest.pt")
     assert state["complete"] and len(state["rng"]) == 2
-    assert state["tokens"] == 1024
+    assert state["completed_epochs"] == 2
+    assert state["tokens"] == 2 * state["steps_per_epoch"] * 4 * 64
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--epochs", "0"],
+        ["--epochs", "-1"],
+        ["--epochs", "1.5"],
+        ["--tokens", "0"],
+        ["--epochs", "2", "--tokens", "1024"],
+    ],
+)
+def test_invalid_budgets(args):
+    with pytest.raises(SystemExit):
+        parser().parse_args(args)
+
+
+def test_epochs_are_global_and_padding_stays_inside_epoch():
+    t = {"seed": 42, "global_batch": 4, "curriculum": False}
+    steps, per_epoch = plan_training(parser().parse_args(["--epochs", "2"]), t, 9, 64, None)
+    assert (steps, per_epoch) == (6, 3)
+    assert t["target_tokens"] == 9 * 64 * 2
+
+    def draws(rank, start=0):
+        return list(BatchPlan(range(9), t, rank, 2, 2, start, steps))
+
+    a, b = draws(0), draws(1)
+    assert draws(0, 2) == a[2:] and draws(1, 3) == b[3:]
+    for start in (0, 3):
+        ids = [idx for j in range(start, start + 3) for pool, idx in a[j] + b[j]]
+        assert sorted(ids[:9]) == list(range(9))
+        assert ids[9:] == ids[:3]
+
+
+def test_epoch_resume_and_conflict(example, tmp_path, capsys):
+    rt = Runtime(True)
+    ref, out = tmp_path / "ref", tmp_path / "actual"
+    args = arguments(example, out)
+    flags = ["--epochs", "2"]
+    cfg = read_config(example[0])
+    per_epoch = (len(PackedStories(example[1], 64)) + 3) // 4
+    run(parser().parse_args(arguments(example, ref) + flags), rt)
+    run(parser().parse_args(args + flags + ["--stop-after", str(per_epoch)]), rt)
+    slot = out / "checkpoints/latest.pt"
+    first = read_checkpoint(slot)
+    assert first["step"] == per_epoch and first["completed_epochs"] == 1 and not first["complete"]
+    assert first["metrics"]["validation_loss"] > 0
+    before = digest(slot)
+    with pytest.raises(ValueError, match="mismatch"):
+        run(parser().parse_args(args + ["--epochs", "3"]), rt)
+    assert digest(slot) == before
+    run(parser().parse_args(args + ["--resume"]), rt)
+    state = read_checkpoint(slot)
+    assert state["complete"] and state["completed_epochs"] == 2
+    assert state["step"] == 2 * per_epoch
+    assert state["tokens"] == state["step"] * cfg["training"]["global_batch"] * 64
+    assert list(slot.parent.iterdir()) == [slot]
+    original = read_checkpoint(ref / "checkpoints/latest.pt")
+    for k, v in original["model"].items():
+        torch.testing.assert_close(v, state["model"][k], atol=0, rtol=0)
+    summary = json.loads((out / "final_models" / state["name"] / "training_summary.json").read_text())
+    assert summary["completed_epochs"] == 2 and summary["steps_per_epoch"] == per_epoch
+    assert "Epoch 2/2" in capsys.readouterr().out
+
+
+def test_explicit_legacy_token_budget_inherited_on_resume(example, tmp_path):
+    args = arguments(example, tmp_path)
+    rt = Runtime(True)
+    run(parser().parse_args(args + ["--tokens", "512", "--stop-after", "1"]), rt)
+    run(parser().parse_args(args + ["--resume"]), rt)
+    saved = read_checkpoint(tmp_path / "checkpoints/latest.pt")
+    assert saved["complete"] and saved["step"] == 2 and saved["tokens"] == 512
+    assert "epochs" not in saved["settings"]["training"]

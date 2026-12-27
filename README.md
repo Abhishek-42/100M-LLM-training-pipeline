@@ -4,21 +4,26 @@ A 41,955,840-parameter English story model trained from scratch with PyTorch and
 
 ## How to train Rix-42M on Kaggle with two T4 GPUs
 
-### 1. Prepare the notebook and source
+### 1. Load the training code from GitHub
 
-1. On your laptop, open a terminal in the project root and run `python scripts/bundle.py`. This creates `rix-source.zip` using only the Python standard library. Rebuild it after changing the source or configuration.
-2. Import [final_model.ipynb](final_model.ipynb) into Kaggle. Attach `rix-source.zip` as an input. The notebook uses this archive, so you can train without pushing to GitHub.
-3. Select **two T4 GPUs** and enable internet for dependency installation and the first TinyStories download.
-4. In **section 1**, leave `PREVIOUS = None` for a new run. Leave `SOURCE = None` if exactly one file named `rix-source.zip` is visible under `/kaggle/input/`. If there are multiple copies, set `SOURCE` to the exact path of the archive you want.
+1. Open [final_model.ipynb](final_model.ipynb) in Kaggle and select **two T4 GPUs**. Enable internet for GitHub, dependencies and TinyStories.
+2. Leave `PREVIOUS = None` for a fresh run. Section 1 clones [the training repository](https://github.com/Abhishek-42/100M-LLM-training-pipeline) into `/kaggle/working/Rix`. No source ZIP is needed.
+3. Check the commit printed by section 1. Rerunning that cell reuses the checkout. A fresh run in a new session picks up the latest default branch. For recovery the notebook reads `rix-commit.txt` from the previous output and checks out the recorded revision.
+
+If your existing copy of the notebook still asks for a source ZIP, run this extra cell **before section 1** in a fresh session. The older notebook will detect the cloned folder and skip the ZIP step.
+
+```python
+!git clone https://github.com/Abhishek-42/100M-LLM-training-pipeline.git /kaggle/working/Rix
+```
 
 ### 2. Choose a pilot or full training run
 
-Edit **section 4** before running the notebook.
+For a fresh run, set the **Epochs** field in section 4 before launching section 9. The default is two. For unattended runs without a widget, set the environment variable `RIX_EPOCHS` before section 4 or use the command line below. The notebook reads the field at launch. Changing it during training has no effect.
 
 | Setting | Short pilot | Full training |
 |---|---:|---:|
 | `SAMPLES` | `10_000` | `None` |
-| `TOKENS` | `1_000_000` | `500_000_000` |
+| **Epochs** | `1` | `2` |
 | `MINUTES` | `None` | `None` or a time limit |
 
 I recommend the pilot first to verify the GPUs and estimate throughput. **Start the full run in a fresh working directory with `PREVIOUS = None`.** The pilot cache and checkpoint belong to a different dataset and token budget.
@@ -39,17 +44,17 @@ Section 9 launches both GPUs with one command. You do not need to start a second
 
 ### 4. Save progress and resume in another session
 
-**Save the notebook outputs before ending the session.** The trainer replaces `latest.pt` about every 30 minutes, at a planned pause and on completion. A checkpoint in a discarded working directory cannot be recovered.
+**Save the notebook outputs before ending the session.** The trainer replaces `latest.pt` about every 30 minutes, at epoch boundaries, at a planned pause and on completion. A checkpoint in a discarded working directory cannot be recovered.
 
-1. Keep the original source archive and the saved output containing both `models/checkpoints/latest.pt` and `data/tokenized/tinystories/`.
-2. In a new session, attach the same source archive and the previous output. In **section 1**, point `PREVIOUS` to the directory that contains both `models/` and `data/`. Replace the example input name below with your actual path.
+1. Save the output containing `rix-commit.txt`, `models/checkpoints/latest.pt` and `data/tokenized/tinystories/`. Older outputs without a commit file use the current checkout.
+2. In a new session, attach the previous output. In **section 1**, point `PREVIOUS` to the directory that contains both `models/` and `data/`. Replace the example input name below with your actual path.
 
    ```python
    PREVIOUS = Path('/kaggle/input/previous-rix-output')
    ```
 
-3. Keep the same two GPUs, training configuration, `SAMPLES` and total `TOKENS`. You can change `MINUTES` for the new session. Do not subtract already processed tokens from the target.
-4. Run the notebook from the top. Check that section 4 prints `Resume` and section 9 reports the next update. If you expected a resume and see `Fresh run`, stop before section 9 and check the input path.
+3. Keep the same two GPUs, training configuration and `SAMPLES`. Section 9 restores the saved epoch count or legacy token budget. You may change `MINUTES` for the new session.
+4. Run the notebook from the top. Check that section 4 prints `Resume` and section 9 reports the next update. If you expected a resume and see the Epochs field, stop before section 9 and check the input path.
 
 ### 5. Download the trained model
 
@@ -73,7 +78,7 @@ python -m pip install -r requirements.txt
 python scripts/verify_setup.py
 python scripts/prepare_data.py
 python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/smoke.py
-python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/train.py
+python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/train.py --epochs 2
 ```
 
 For one GPU or CPU use `python scripts/train.py`. A laptop is primarily an inference target. On low-memory hardware use `--batch-size 1 --workers 0` or `--cpu` for a small smoke test. The full training budget is intended for Kaggle.
@@ -92,8 +97,25 @@ Set `training.curriculum: false` for pure TinyStories. The enrichment is experim
 
 ### Training controls
 
+From a blank Kaggle notebook, after cloning the repository, installing dependencies and preparing the data in the project root, run one of these cells. Use the same working directory and output location on resume.
+
+```python
+!torchrun --standalone --nproc-per-node=2 scripts/train.py --epochs 2
+```
+
+Change just the number to choose the total epochs. To continue an existing run, use the saved budget.
+
+```python
+!torchrun --standalone --nproc-per-node=2 scripts/train.py --resume
+```
+
+One base epoch draws one dataset-sized round of complete packed blocks. The trainer rounds up to full global updates, padding the final batch from the same shuffled epoch. The curriculum may substitute enrichment blocks in later updates. With the default 512-token context and 64-block global batch, updates per epoch equal `ceil(floor(train_tokens / 512) / 64)` across both GPUs combined. Validation and the single rolling checkpoint also run at each epoch boundary.
+
+Choose either `--epochs` or `--tokens`. With neither flag, a fresh terminal run keeps the configured token budget. A base-model resume inherits the original budget and rejects conflicting overrides. For a different training length, start a new run in a separate output directory.
+
 | Option | Effect |
 |---|---|
+| `--epochs 2` | Total number of epochs across all sessions, including prior progress |
 | `--tokens 500000000` | Total planned input positions for the entire run, including prior progress |
 | `--batch-size 16` | Per-worker microbatch, bypass tuning. Must divide the global batch divided by worker count |
 | `--benchmark` | Probe eligible per-device sizes and exit without writing weights |
@@ -123,7 +145,7 @@ models/
     training_summary.json
 ```
 
-Rank zero saves every 30 minutes at update boundaries, at a scheduled pause and at completion. It writes a temporary file, syncs it, checks the archive and reloads the recovery state before replacing the previous slot. Allow disk space for **two recovery files during replacement**. Only `latest.pt` is retained. There is no numbered or best-model backup. Avoid simultaneous independent jobs in the same output directory.
+Rank zero saves every 30 minutes at update boundaries, at the end of each requested base epoch, at a scheduled pause and at completion. It writes a temporary file, syncs it, checks the archive and reloads the recovery state before replacing the previous slot. Allow disk space for **two recovery files during replacement**. Only `latest.pt` is retained. There is no numbered or best-model backup. Avoid simultaneous independent jobs in the same output directory.
 
 The slot holds FP32 weights, optimizer, scheduler, gradient scaler, rank-specific RNG states, configuration, data identity, progress and metrics. Data position is derived from completed updates and a deterministic global permutation. The original config, precision, device count, and cache must match. If a job is interrupted, rerun with the same total budget. CUDA operations can still introduce numerical differences. A completed run is idempotent and can restore a missing export from its final checkpoint. Final weights are the **last** trained weights in FP16, not the optimizer state. Existing final folders are versioned and never deliberately replaced. Earlier GPT-2 weights are incompatible and left untouched.
 
